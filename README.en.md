@@ -25,7 +25,7 @@ While running an app inside LiveContainer, tap the floating edge button to retur
 
 First, make sure the target app opens normally in LiveContainer and `TweakLoader` isn't disabled.
 
-Go to [GitHub Releases](https://github.com/Shigz007/ReturnToLC-Edge/releases), download the `.dylib` from the **Assets** section of the release you want, and save it to the Files app. (You don't need `Source code` if you're only using the tweak.) For unreleased versions, build from source.
+Go to [GitHub Releases](https://github.com/Shigz007/ReturnToLC-Edge/releases), download the `.dylib` from the **Assets** section of the release you want, and save it to the Files app. (You don't need `Source code` if you're only using the tweak.)
 
 1. Open **Tweaks** in LiveContainer, tap **+ → New Folder**, and create a folder (e.g. `ReturnToLC`).
 2. Open that folder, tap **+ → Import Tweak**, and select the `.dylib` you downloaded.
