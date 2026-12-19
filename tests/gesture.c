@@ -1,3 +1,4 @@
+#include "../Drift.h"
 #include "../RTLCGesture.h"
 #include <assert.h>
 #include <stdio.h>
@@ -107,6 +108,19 @@ static void landscape(void) {
     }
 }
 int main(void) {
+    for (int i = 0; i < 4; ++i) {
+        closeTo(driftValue(i, NAN), ranges[i].initial);
+        closeTo(driftValue(i, -10), ranges[i].min);
+        closeTo(driftValue(i, 100), ranges[i].max);
+        closeTo(driftValue(i, ranges[i].initial), ranges[i].initial);
+    }
+    for (int mask = 0; mask < 16; ++mask)
+        assert(driftCanFade(mask & 1, mask & 2, mask & 4, mask & 8) == !mask);
+    assert(driftTap(false, true) == DriftWait);
+    assert(driftTap(true, true) == DriftSettings);
+    assert(driftTap(true, false) == DriftNone);
+    assert(driftTap(false, false) == DriftNone);
+    puts("DriftLC appearance, fade gates and tap decisions passed.");
     landscape();
     tapAndHold();
     motion();

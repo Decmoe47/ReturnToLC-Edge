@@ -8,7 +8,7 @@
 
 // LiveContainer exposes its guest state through these NSUserDefaults methods.
 // Check availability at runtime to avoid a hard dependency on its internals.
-@interface NSUserDefaults (RTLCGuestContext)
+@interface NSUserDefaults (DriftGuestContext)
 + (NSDictionary *)guestAppInfo;
 + (NSString *)lcGuestAppId;
 @end
@@ -35,9 +35,70 @@ static BOOL RTLCUsesGlassShadowStyling(void) {
     return NO;
 }
 
-static NSString *const RTLCSideKey = @"ReturnToLC.edge.left";
-static NSString *const RTLCLegacyHeightKey = @"ReturnToLC.edge.fraction";
-static NSString *const RTLCHeightKey = @"ReturnToLC.edge.dockFraction";
+#import "Drift.h"
+
+static NSString *DText(NSString *zh, NSString *en) {
+    NSString *lang = NSLocale.preferredLanguages.firstObject;
+    return [lang hasPrefix:@"zh"] ? zh : en;
+}
+
+static NSString *DKey(NSString *name) {
+    NSString *guest = [NSUserDefaults respondsToSelector:@selector(lcGuestAppId)]
+        ? [NSUserDefaults lcGuestAppId] : nil;
+    return [NSString stringWithFormat:@"io.decmoe47.DriftLC.%@.%@",
+            guest.length ? guest : NSBundle.mainBundle.bundleIdentifier, name];
+}
+
+// Remain possible until the last finger lifts. Never claim an event.
+@interface DriftObserver : UIGestureRecognizer
+@property(nonatomic, copy) void (^activity)(BOOL);
+@property(nonatomic) NSUInteger fingers;
+@end
+@implementation DriftObserver
+- (BOOL)canPreventGestureRecognizer:(UIGestureRecognizer *)g { return NO; }
+- (BOOL)canBePreventedByGestureRecognizer:(UIGestureRecognizer *)g { return NO; }
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    self.fingers += t.count;
+    self.activity(YES);
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    self.fingers -= MIN(self.fingers, t.count);
+    if (!self.fingers) {
+        self.activity(NO);
+        self.state = UIGestureRecognizerStateFailed;
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    [self touchesEnded:t withEvent:e];
+}
+- (void)reset {
+    [super reset];
+    if (self.fingers) self.activity(NO);
+    self.fingers = 0;
+}
+@end
+
+@interface DriftField : UITextField
+@end
+@implementation DriftField
+- (BOOL)canBecomeFirstResponder { return NO; }
+@end
+
+static UIVisualEffectView *DMaterial(void) {
+    if (@available(iOS 26.0, *)) {
+        UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+        effect.interactive = YES;
+        UIVisualEffectView *view = [[UIVisualEffectView alloc] initWithEffect:effect];
+        view.cornerConfiguration = [UICornerConfiguration capsuleConfiguration];
+        return view;
+    }
+    UIVisualEffectView *view = [[UIVisualEffectView alloc] initWithEffect:
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
+    view.clipsToBounds = YES;
+    return view;
+}
+#define RTLCSideKey DKey(@"left")
+#define RTLCHeightKey DKey(@"dock")
 static NSString *const RTLCReturnURL = @"livecontainer://livecontainer-launch?bundle-name=ui";
 
 static const CGFloat pillWidth = 9, pillHeight = 58, edgeGap = 3;
@@ -51,13 +112,13 @@ static CGFloat bounded(CGFloat value, CGFloat low, CGFloat high) {
 
 // Observe the same touch as the glass. Use coordinates of the stationary overlay,
 // so moving the key underneath the finger never changes the measured distance.
-@interface RTLCEdgeTouch : UIGestureRecognizer
+@interface DriftEdgeTouch : UIGestureRecognizer
 @property(nonatomic, weak) UIView *coordinateView;
 @property(nonatomic) RTLCGesture input;
 - (BOOL)unlock;
 @end
 
-@implementation RTLCEdgeTouch
+@implementation DriftEdgeTouch
 - (BOOL)unlock {
     return RTLCUnlock(&_input, _input.start + RTLCHoldDuration);
 }
@@ -98,7 +159,7 @@ static BOOL isActiveWindow(UIWindow *window) {
 }
 
 static char RTLCGeometryContext;
-@interface RTLCEdgeOverlay : UIView <UIGestureRecognizerDelegate>
+@interface DriftEdgeOverlay : UIView <UIGestureRecognizerDelegate>
 @property(nonatomic, weak) UIWindowScene *observedScene;
 @property(nonatomic) BOOL observingDevice;
 @property(nonatomic) NSUInteger geometryGeneration;
@@ -107,12 +168,15 @@ static char RTLCGeometryContext;
 @property(nonatomic, strong) UIView *edgeHighlight;
 @property(nonatomic) BOOL leading;
 @property(nonatomic) CGFloat fraction;
-@property(nonatomic) BOOL legacyHeight;
+@property(nonatomic) BOOL pendingTap, protect, down;
+@property(nonatomic, strong) DriftObserver *observer;
+@property(nonatomic, strong) DriftField *field;
+@property(nonatomic, strong) UIView *panel;
 @property(nonatomic) BOOL tracking;
 @property(nonatomic) BOOL holdFired;
 @property(nonatomic, strong) UIImpactFeedbackGenerator *holdFeedback;
 @property(nonatomic) CGPoint startCenter;
-@property(nonatomic, strong) RTLCEdgeTouch *touch;
+@property(nonatomic, strong) DriftEdgeTouch *touch;
 @property(nonatomic) CGRect previousArea;
 @property(nonatomic) BOOL suspended;
 @property(nonatomic) BOOL opening;
@@ -126,20 +190,271 @@ static char RTLCGeometryContext;
 - (void)wake;
 @end
 
-@implementation RTLCEdgeOverlay
+@implementation DriftEdgeOverlay { double _values[4]; }
+- (void)loadAppearance {
+    NSDictionary *prefs = [NSUserDefaults.standardUserDefaults dictionaryForKey:DKey(@"appearance")];
+    for (int i = 0; i < 4; i++) {
+        NSNumber *n = prefs[@(i).stringValue];
+        _values[i] = driftValue(i, [n isKindOfClass:NSNumber.class] ? n.doubleValue : NAN);
+    }
+    self.protect = ![prefs[@"disabled"] boolValue];
+}
+
+- (void)saveAppearance {
+    NSMutableDictionary *prefs = [@{@"disabled":@(!self.protect)} mutableCopy];
+    for (int i = 0; i < 4; i++) prefs[@(i).stringValue] = @(_values[i]);
+    [NSUserDefaults.standardUserDefaults setObject:prefs forKey:DKey(@"appearance")];
+}
+
+- (CGFloat)targetHeight { return MAX(hitHeight, pillHeight * _values[0] + 12); }
+
+- (void)plain {
+    [self.carrier addSubview:self.glass];
+    [self.field removeFromSuperview];
+    self.field = nil;
+    self.glass.frame = self.carrier.bounds;
+    self.carrier.layer.shadowOpacity = RTLCUsesGlassShadowStyling() ? 0 : .22;
+}
+
+- (void)renderPill {
+    CGRect box = CGRectMake(0, 0, pillWidth * _values[0], pillHeight * _values[0]);
+    self.carrier.bounds = box;
+    CGFloat radius = box.size.width / 2;
+    self.carrier.layer.shadowPath = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:radius].CGPath;
+    self.edgeHighlight.frame = box;
+    self.edgeHighlight.layer.cornerRadius = radius;
+    if (@available(iOS 26.0, *)) {} else self.glass.layer.cornerRadius = radius;
+    if (!self.protect || !self.window) { [self plain]; return; }
+    @try {
+        if (!self.field) {
+            DriftField *field = [[DriftField alloc] initWithFrame:box];
+            field.userInteractionEnabled = NO;
+            field.accessibilityElementsHidden = YES;
+            field.backgroundColor = UIColor.clearColor;
+            field.opaque = NO;
+            field.secureTextEntry = YES;
+            self.field = field;
+            [self.carrier addSubview:field];
+        }
+        self.field.frame = box;
+        [self.field setNeedsLayout];
+        [self.field layoutIfNeeded];
+        for (UIView *canvas in self.field.subviews) {
+            if (![NSStringFromClass(canvas.class) hasSuffix:@"TextLayoutCanvasView"] ||
+                canvas.hidden || canvas.alpha < .99 || !self.field.isSecureTextEntry ||
+                CGRectIsEmpty(canvas.bounds)) continue;
+            CGRect local = [canvas convertRect:box fromView:self.carrier];
+            if (!CGRectContainsRect(CGRectInset(canvas.bounds, -1, -1), local)) continue;
+            canvas.backgroundColor = UIColor.clearColor;
+            canvas.opaque = NO;
+            if (self.glass.superview != canvas) [canvas addSubview:self.glass];
+            self.glass.frame = local;
+            self.carrier.layer.shadowOpacity = 0;
+            return;
+        }
+    } @catch (NSException *exception) {
+        // UIKit's private view hierarchy is optional.
+    }
+    [self plain];
+}
+
+- (void)single {
+    self.pendingTap = NO;
+    [self returnToLC];
+}
+
+- (void)closePanel {
+    [self.panel removeFromSuperview];
+    self.panel = nil;
+    self.isAccessibilityElement = YES;
+    [self wake];
+}
+
+- (UILabel *)label:(NSString *)text {
+    UILabel *label = [UILabel new];
+    label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+    label.numberOfLines = 0;
+    label.text = text;
+    return label;
+}
+
+- (void)refreshPanel {
+    NSArray *names = @[DText(@"按钮大小", @"Size"), DText(@"活跃透明度", @"Active opacity"),
+        DText(@"静止透明度", @"Idle opacity"), DText(@"自动淡出等待时间", @"Idle delay")];
+    for (int i = 0; i < 4; i++) {
+        UISlider *slider = (id)[self.panel viewWithTag:100+i];
+        if (!slider.tracking) slider.value = _values[i];
+        slider.accessibilityLabel = names[i];
+        UILabel *label = (id)[self.panel viewWithTag:200+i];
+        NSString *value = i == 3 ? [NSString stringWithFormat:@"%.1f s", _values[i]]
+                                 : [NSString stringWithFormat:@"%.0f%%", 100*_values[i]];
+        label.text = [NSString stringWithFormat:@"%@    %@", names[i], value];
+        slider.accessibilityValue = value;
+    }
+    for (int i = 1; i <= 2; i++) {
+        UIView *sample = [self.panel viewWithTag:300+i];
+        CGFloat width = pillWidth * _values[0];
+        sample.bounds = CGRectMake(0, 0, width, pillHeight * _values[0]);
+        sample.alpha = _values[i];
+        if (@available(iOS 26.0, *)) {} else sample.layer.cornerRadius = width/2;
+    }
+    [(UISwitch *)[self.panel viewWithTag:400] setOn:self.protect];
+    [self.panel viewWithTag:401].hidden = !self.protect || self.field != nil;
+    [self wake];
+}
+
+- (void)adjust:(UIControl *)sender {
+    if (sender.tag == 400) self.protect = ((UISwitch *)sender).on;
+    else {
+        int i = (int)sender.tag - 100;
+        _values[i] = driftValue(i, ((UISlider *)sender).value);
+    }
+    if (sender.tag == 100 || sender.tag == 400) {
+        [self renderPill];
+        [self setNeedsLayout];
+    }
+    [self saveAppearance];
+    [self refreshPanel];
+}
+
+- (UIButton *)button:(NSString *)title action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    [button setTitle:title forState:UIControlStateNormal];
+    [button addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [button.heightAnchor constraintGreaterThanOrEqualToConstant:44].active = YES;
+    return button;
+}
+
+- (void)askReset {
+    UIView *row = [self.panel viewWithTag:500];
+    row.hidden = !row.hidden;
+}
+- (void)resetDefaults {
+    for (int i = 0; i < 4; i++) _values[i] = ranges[i].initial;
+    self.protect = YES;
+    self.leading = NO;
+    self.fraction = .6;
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:RTLCSideKey];
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:RTLCHeightKey];
+    [self saveAppearance];
+    [self renderPill];
+    [self setNeedsLayout];
+    [self refreshPanel];
+    [self askReset];
+}
+- (void)showPanel {
+    if (self.panel || self.suspended) return;
+    self.isAccessibilityElement = NO;
+    self.panel = [[UIView alloc] initWithFrame:self.bounds];
+    self.panel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.panel.accessibilityViewIsModal = YES;
+    self.panel.backgroundColor = [UIColor.blackColor colorWithAlphaComponent:.26];
+    [self addSubview:self.panel];
+    UIVisualEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
+    if (@available(iOS 26.0, *)) effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
+    UIVisualEffectView *card = [[UIVisualEffectView alloc] initWithEffect:effect];
+    card.layer.cornerRadius = 26;
+    card.clipsToBounds = YES;
+    [self.panel addSubview:card];
+    UILabel *title = [self label:@"DriftLC"];
+    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[title,
+        [self button:DText(@"完成", @"Done") action:@selector(closePanel)]]];
+    [card.contentView addSubview:header];
+    UIScrollView *scroll = [UIScrollView new];
+    [card.contentView addSubview:scroll];
+    UIStackView *stack = [UIStackView new];
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 8;
+    [scroll addSubview:stack];
+    for (UIView *view in @[card, header, scroll, stack]) view.translatesAutoresizingMaskIntoConstraints = NO;
+    UILayoutGuide *safe = self.panel.safeAreaLayoutGuide;
+    NSLayoutConstraint *width = [card.widthAnchor constraintEqualToConstant:410];
+    width.priority = 999;
+    NSLayoutConstraint *height = [card.heightAnchor constraintEqualToConstant:720];
+    height.priority = 999;
+    [NSLayoutConstraint activateConstraints:@[width, height,
+        [card.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [card.centerYAnchor constraintEqualToAnchor:safe.centerYAnchor],
+        [card.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-20],
+        [card.heightAnchor constraintLessThanOrEqualToAnchor:safe.heightAnchor constant:-16],
+        [header.topAnchor constraintEqualToAnchor:card.topAnchor constant:6],
+        [header.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
+        [header.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
+        [scroll.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
+        [scroll.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-10]
+    ]];
+    UIStackView *preview = [UIStackView new];
+    preview.distribution = UIStackViewDistributionFillEqually;
+    preview.spacing = 8;
+    [preview.heightAnchor constraintEqualToConstant:106].active = YES;
+    for (int i = 1; i <= 2; i++) {
+        UIView *tile = [[UIView alloc] initWithFrame:CGRectMake(0,0,120,106)];
+        tile.backgroundColor = i == 1 ? UIColor.systemIndigoColor : UIColor.systemTealColor;
+        tile.layer.cornerRadius = 16;
+        UILabel *caption = [self label:i == 1 ? DText(@"活跃", @"Active") : DText(@"静止", @"Idle")];
+        caption.textColor = UIColor.whiteColor;
+        caption.frame = CGRectMake(12, 30, 80, 46);
+        [tile addSubview:caption];
+        UIView *sample = DMaterial();
+        sample.tag = 300+i;
+        sample.center = CGPointMake(100,53);
+        sample.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        [tile addSubview:sample];
+        [preview addArrangedSubview:tile];
+    }
+    [stack addArrangedSubview:preview];
+    for (int i = 0; i < 4; i++) {
+        UILabel *label = [self label:@""];
+        label.tag = 200+i;
+        [stack addArrangedSubview:label];
+        UISlider *slider = [UISlider new];
+        slider.tag = 100+i;
+        slider.minimumValue = ranges[i].min;
+        slider.maximumValue = ranges[i].max;
+        [slider addTarget:self action:@selector(adjust:) forControlEvents:UIControlEventValueChanged];
+        [stack addArrangedSubview:slider];
+    }
+    UISwitch *toggle = [UISwitch new];
+    toggle.tag = 400;
+    [toggle addTarget:self action:@selector(adjust:) forControlEvents:UIControlEventValueChanged];
+    toggle.accessibilityLabel = DText(@"截屏时隐藏悬浮按钮（实验性）", @"Hide button in screenshots (experimental)");
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[[self label:toggle.accessibilityLabel], toggle]];
+    row.alignment = UIStackViewAlignmentCenter;
+    [stack addArrangedSubview:row];
+    UILabel *fallback = [self label:DText(@"保护不可用，已恢复普通显示", @"Protection unavailable. Using normal mode.")];
+    fallback.tag = 401;
+    [stack addArrangedSubview:fallback];
+    [stack addArrangedSubview:[self label:DText(@"此功能使用非官方的 iOS 安全渲染机制，属于实验性功能，可能因系统版本、宿主 App 或 LiveContainer 环境不同而失效，也可能影响 Liquid Glass 显示效果。遇到异常时请关闭此功能。", @"This experimental feature uses an unofficial iOS secure rendering mechanism. It may fail depending on the OS version, host app or LiveContainer environment, and may affect Liquid Glass. Turn it off if you notice problems.")]];
+    [stack addArrangedSubview:[self button:DText(@"恢复默认设置", @"Restore defaults") action:@selector(askReset)]];
+    UIStackView *confirm = [[UIStackView alloc] initWithArrangedSubviews:@[
+        [self button:DText(@"确认重置位置和外观", @"Reset position and style") action:@selector(resetDefaults)],
+        [self button:DText(@"取消", @"Cancel") action:@selector(askReset)]]];
+    confirm.tag = 500;
+    [stack addArrangedSubview:confirm];
+    confirm.hidden = YES;
+    [self refreshPanel];
+}
 - (instancetype)initWithFrame:(CGRect)frame {
     if (!(self = [super initWithFrame:frame])) return nil;
     self.backgroundColor = UIColor.clearColor;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.isAccessibilityElement = YES;
     self.accessibilityTraits = UIAccessibilityTraitButton;
-    self.accessibilityLabel = @"返回 LiveContainer";
-    self.accessibilityHint = @"轻点返回，长按后拖动可换边或调整高度";
+    self.accessibilityLabel = DText(@"返回 LiveContainer", @"Return to LiveContainer");
+    self.accessibilityHint = DText(@"轻点返回，双击设置，长按拖动", @"Tap to return, double tap for settings, hold to drag");
 
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     _leading = [defaults boolForKey:RTLCSideKey];
-    _legacyHeight = ![defaults objectForKey:RTLCHeightKey] && [defaults objectForKey:RTLCLegacyHeightKey] != nil;
-    NSString *key = _legacyHeight ? RTLCLegacyHeightKey : RTLCHeightKey;
+    [self loadAppearance];
+    NSString *key = RTLCHeightKey;
     double saved = [defaults objectForKey:key] ? [defaults doubleForKey:key] : 0.6;
     _fraction = isfinite(saved) ? bounded(saved, 0, 1) : 0.6;
 
@@ -152,18 +467,7 @@ static char RTLCGeometryContext;
                                                                 cornerRadius:pillWidth / 2].CGPath;
     }
     [self addSubview:_carrier];
-
-    if (@available(iOS 26.0, *)) {
-        UIGlassEffect *material = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
-        material.interactive = YES;
-        _glass = [[UIVisualEffectView alloc] initWithEffect:material];
-        _glass.cornerConfiguration = [UICornerConfiguration capsuleConfiguration];
-    } else {
-        _glass = [[UIVisualEffectView alloc] initWithEffect:
-                  [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-        _glass.layer.cornerRadius = pillWidth / 2;
-        _glass.clipsToBounds = YES;
-    }
+    _glass = DMaterial();
     _glass.frame = _carrier.bounds;
     if (@available(iOS 17.5, *)) {
         _holdFeedback = [UIImpactFeedbackGenerator feedbackGeneratorWithStyle:UIImpactFeedbackStyleRigid
@@ -180,14 +484,24 @@ static char RTLCGeometryContext;
     _edgeHighlight.layer.borderColor = [UIColor.whiteColor colorWithAlphaComponent:0.26].CGColor;
     [_glass.contentView addSubview:_edgeHighlight];
 
-    RTLCEdgeTouch *touch = [[RTLCEdgeTouch alloc] initWithTarget:self action:@selector(onTouch:)];
+    DriftEdgeTouch *touch = [[DriftEdgeTouch alloc] initWithTarget:self action:@selector(onTouch:)];
     _touch = touch;
     touch.coordinateView = self;
     touch.delegate = self;
     touch.cancelsTouchesInView = NO;
     touch.delaysTouchesBegan = NO;
     touch.delaysTouchesEnded = NO;
-    [_glass addGestureRecognizer:touch];
+    [self addGestureRecognizer:touch];
+    _observer = [[DriftObserver alloc] initWithTarget:nil action:NULL];
+    _observer.cancelsTouchesInView = NO;
+    _observer.delaysTouchesBegan = NO;
+    _observer.delaysTouchesEnded = NO;
+    __weak DriftEdgeOverlay *weakSelf = self;
+    _observer.activity = ^(BOOL down) {
+        DriftEdgeOverlay *overlay = weakSelf;
+        overlay.down = down;
+        [overlay wake];
+    };
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     for (NSNotificationName name in @[UIApplicationWillResignActiveNotification,
            UIApplicationDidEnterBackgroundNotification, UISceneWillDeactivateNotification,
@@ -204,6 +518,9 @@ static char RTLCGeometryContext;
     return self;
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    return !self.panel && touch.view == self;
+}
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
         shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return other.view == self.glass || [other.view isDescendantOfView:self.glass];
@@ -217,6 +534,7 @@ static char RTLCGeometryContext;
     if (!self.suspended) { [self cancelInteraction]; [self wake]; }
 }
 - (void)cancelInteraction {
+    self.pendingTap = NO;
     self.tracking = NO;
     self.holdFired = NO;
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
@@ -230,6 +548,8 @@ static char RTLCGeometryContext;
 }
 - (void)suspend {
     self.suspended = YES;
+    self.observer.enabled = NO;
+    self.down = NO;
     self.opening = NO;
     self.requestID++;
     [self cancelInteraction];
@@ -237,6 +557,7 @@ static char RTLCGeometryContext;
 - (void)resume {
     if (!self.window || !self.suspended) return;
     self.suspended = NO;
+    self.observer.enabled = YES;
     self.touch.enabled = YES;
     [self setNeedsLayout];
     [self wake];
@@ -246,9 +567,9 @@ static char RTLCGeometryContext;
     // A 180-degree flip can leave bounds and safeAreaInsets unchanged.
     // Re-evaluate the fixed-screen transform now and after UIKit settles.
     NSUInteger generation = ++self.geometryGeneration;
-    __weak RTLCEdgeOverlay *weakOverlay = self;
+    __weak DriftEdgeOverlay *weakOverlay = self;
     void (^refreshPosition)(void) = ^{
-        RTLCEdgeOverlay *overlay = weakOverlay;
+        DriftEdgeOverlay *overlay = weakOverlay;
         if (!overlay.window || overlay.suspended || overlay.geometryGeneration != generation) return;
         if (!CGRectEqualToRect(overlay.previousArea, [overlay safeMovementArea])) {
             [overlay setNeedsLayout];
@@ -286,7 +607,10 @@ static char RTLCGeometryContext;
 - (void)didMoveToWindow {
     [super didMoveToWindow];
     [self stopRotationUpdates];
+    [self.observer.view removeGestureRecognizer:self.observer];
     if (!self.window) { [self suspend]; return; }
+    [self.window addGestureRecognizer:self.observer];
+    [self renderPill];
     if (@available(iOS 26.0, *)) {
         self.observedScene = self.window.windowScene;
         [self.observedScene addObserver:self forKeyPath:@"effectiveGeometry"
@@ -324,14 +648,14 @@ static char RTLCGeometryContext;
         // the physical top of the display instead of guessing from device tilt.
         int camera = [self landscapeCameraSide];
         RTLCInsets margins = {insets.top, insets.left, insets.bottom, insets.right};
-        margins = RTLCLandscapeInsets(margins, CGRectGetHeight(bounds), hitHeight, camera);
+        margins = RTLCLandscapeInsets(margins, CGRectGetHeight(bounds), self.targetHeight, camera);
         margins.left -= RTLCIslandShift(insets.left, camera, true);
         margins.right -= RTLCIslandShift(insets.right, camera, false);
         insets = UIEdgeInsetsMake(margins.top, margins.left, margins.bottom, margins.right);
     }
     CGRect area = UIEdgeInsetsInsetRect(bounds, insets);
-    CGFloat insetX = MIN(edgeGap + pillWidth / 2, MAX(0, area.size.width / 2));
-    CGFloat insetY = MIN(hitHeight / 2, MAX(0, area.size.height / 2));
+    CGFloat insetX = MIN(edgeGap + pillWidth * _values[0] / 2, MAX(0, area.size.width / 2));
+    CGFloat insetY = MIN(self.targetHeight / 2, MAX(0, area.size.height / 2));
     return CGRectInset(area, insetX, insetY);
 }
 - (CGRect)movementAreaForSafeArea:(CGRect)safe {
@@ -340,7 +664,7 @@ static char RTLCGeometryContext;
     if (height <= CGRectGetWidth(bounds) || CGRectIsEmpty(safe)) return safe;
 
     // Landscape already accounts for the same band in RTLCLandscapeInsets.
-    CGFloat halfHit = hitHeight / 2;
+    CGFloat halfHit = self.targetHeight / 2;
     CGFloat lo = MAX(CGRectGetMinY(safe), CGRectGetMinY(bounds) + 0.08 * height + halfHit);
     CGFloat hi = MIN(CGRectGetMaxY(safe), CGRectGetMinY(bounds) + 0.89 * height - halfHit);
     if (lo > hi) return safe;
@@ -356,17 +680,6 @@ static char RTLCGeometryContext;
     CGRect area = [self safeMovementArea];
     // Old builds stored a safe-area ratio. Recover previous portrait endpoints
     // on a matching layout, without reinterpreting arbitrary landscape values.
-    if (self.legacyHeight && self.window && !self.tracking &&
-        CGRectGetHeight(self.bounds) > CGRectGetWidth(self.bounds)) {
-        CGRect band = [self movementAreaForSafeArea:area];
-        CGFloat oldY = RTLCDockY(self.fraction, CGRectGetMinY(area), CGRectGetMaxY(area));
-        if (CGRectGetHeight(band) > 0 &&
-            (fabs(oldY - CGRectGetMinY(band)) < 0.5 || fabs(oldY - CGRectGetMaxY(band)) < 0.5)) {
-            self.fraction = oldY < CGRectGetMidY(band) ? 0 : 1;
-            self.legacyHeight = NO;
-            [NSUserDefaults.standardUserDefaults setDouble:self.fraction forKey:RTLCHeightKey];
-        }
-    }
     if (!CGRectEqualToRect(area, self.previousArea)) {
         self.previousArea = area;
         [self cancelInteraction];
@@ -380,17 +693,17 @@ static char RTLCGeometryContext;
     [self setNeedsLayout];
 }
 - (CGRect)targetAround:(CGPoint)center {
-    CGFloat offset = self.leading ? edgeGap + pillWidth / 2 : hitWidth - edgeGap - pillWidth / 2;
-    return CGRectMake(center.x - offset, center.y - hitHeight / 2, hitWidth, hitHeight);
+    CGFloat offset = self.leading ? edgeGap + pillWidth * _values[0] / 2 : hitWidth - edgeGap - pillWidth * _values[0] / 2;
+    return CGRectMake(center.x - offset, center.y - self.targetHeight / 2, hitWidth, self.targetHeight);
 }
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.failureAlert || self.suspended || self.hidden || !self.userInteractionEnabled || self.alpha < 0.01) return nil;
+    if (self.panel) return [self.panel hitTest:[self.panel convertPoint:point fromView:self] withEvent:event];
     CALayer *presentation = self.carrier.layer.presentationLayer;
     CGPoint center = presentation ? presentation.position : self.carrier.center;
     if (!CGRectContainsPoint([self targetAround:center], point)) return nil;
     // Route the extended hit area through the real glass responder as well.
-    CGPoint local = [self.glass convertPoint:point fromView:self];
-    return [self.glass hitTest:local withEvent:event] ?: self.glass;
+    return self;
 }
 - (CGRect)accessibilityFrame {
     return UIAccessibilityConvertFrameToScreenCoordinates([self targetAround:self.carrier.center], self);
@@ -404,22 +717,23 @@ static char RTLCGeometryContext;
         if (!self.tracking) self.carrier.transform = CGAffineTransformIdentity;
         self.edgeHighlight.alpha = 1;
     } completion:nil];
-    if (!self.tracking) [self performSelector:@selector(rest) withObject:nil afterDelay:3];
+    [self setOpacity:_values[1] duration:.12];
+    if (driftCanFade(self.down, self.tracking, self.panel != nil, self.suspended))
+        [self performSelector:@selector(rest) withObject:nil afterDelay:_values[3] inModes:@[NSRunLoopCommonModes]];
 }
-- (void)rest {
-    if (self.tracking || self.suspended || !self.window || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()
-        || UIAccessibilityIsReduceTransparencyEnabled() || UIAccessibilityDarkerSystemColorsEnabled()) return;
-    CGFloat inset = self.leading ? self.safeAreaInsets.left : self.safeAreaInsets.right;
-    BOOL island = RTLCIslandShift(inset, [self landscapeCameraSide], self.leading) > 0;
-    [UIView animateWithDuration:0.6 delay:0 options:animationOptions animations:^{
-        self.edgeHighlight.alpha = island ? 0.06 : 0.15;
-        // Transform only the visual layer. The center and hit rectangle stay put.
-        if (!UIAccessibilityIsReduceMotionEnabled()) {
-            CGFloat offset = island ? 3 : 6;
-            self.carrier.transform = CGAffineTransformMakeTranslation(self.leading ? -offset : offset, 0);
-        }
+- (void)setOpacity:(CGFloat)value duration:(NSTimeInterval)duration {
+    if (fabs(self.carrier.alpha - value) < .0001) return;
+    [UIView animateWithDuration:duration delay:0 options:animationOptions animations:^{
+        self.carrier.alpha = value;
     } completion:nil];
 }
+- (void)rest {
+    if (!self.window || !driftCanFade(self.down, self.tracking, self.panel != nil, self.suspended)
+        || UIAccessibilityIsVoiceOverRunning() || UIAccessibilityIsSwitchControlRunning()
+        || UIAccessibilityIsReduceTransparencyEnabled() || UIAccessibilityDarkerSystemColorsEnabled()) return;
+    [self setOpacity:_values[2] duration:.45];
+}
+
 - (void)pressIn {
     if (UIAccessibilityIsReduceMotionEnabled()) return;
     [UIView animateWithDuration:0.12 delay:0 options:animationOptions | UIViewAnimationOptionCurveEaseOut animations:^{
@@ -485,16 +799,17 @@ static char RTLCGeometryContext;
     if (CGRectGetHeight(area) > 0) {
         double y = RTLCProjected(p.y, v.y, CGRectGetHeight(area), false);
         self.fraction = RTLCDockFraction(y, CGRectGetMinY(area), CGRectGetMaxY(area));
-        self.legacyHeight = NO;
+
         [NSUserDefaults.standardUserDefaults setDouble:self.fraction forKey:RTLCHeightKey];
     }
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     [defaults setBool:self.leading forKey:RTLCSideKey];
 }
-- (void)onTouch:(RTLCEdgeTouch *)touch {
+- (void)onTouch:(DriftEdgeTouch *)touch {
     if (self.suspended || !self.window) return;
     RTLCGesture g = touch.input;
     if (touch.state == UIGestureRecognizerStateBegan) {
+        [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(single) object:nil];
         self.tracking = YES;
         self.holdFired = NO;
         [self.holdFeedback prepare];
@@ -531,7 +846,11 @@ static char RTLCGeometryContext;
         [self dock:v];
     }
     [self settleWithVelocity:v];
-    if (action == RTLCReleaseActivate) [self returnToLC];
+    DriftAction tap = driftTap(self.pendingTap, action == RTLCReleaseActivate);
+    self.pendingTap = tap == DriftWait;
+    if (self.pendingTap)
+        [self performSelector:@selector(single) withObject:nil afterDelay:.32 inModes:@[NSRunLoopCommonModes]];
+    else if (tap == DriftSettings) [self showPanel];
 }
 - (void)returnToLC {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -539,10 +858,10 @@ static char RTLCGeometryContext;
         !self.window || !RTLCIsGuestApp()) return;
     self.opening = YES;
     NSUInteger request = ++self.requestID;
-    __weak RTLCEdgeOverlay *weakOverlay = self;
+    __weak DriftEdgeOverlay *weakOverlay = self;
     // Don't permanently block the control if the system never calls back.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        RTLCEdgeOverlay *overlay = weakOverlay;
+        DriftEdgeOverlay *overlay = weakOverlay;
         if (overlay.requestID == request && overlay.opening) {
             overlay.opening = NO;
             overlay.requestID++;
@@ -553,7 +872,7 @@ static char RTLCGeometryContext;
     [UIApplication.sharedApplication openURL:[NSURL URLWithString:RTLCReturnURL] options:@{}
                           completionHandler:^(BOOL accepted) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            RTLCEdgeOverlay *overlay = weakOverlay;
+            DriftEdgeOverlay *overlay = weakOverlay;
             if (!overlay || overlay.requestID != request || overlay.suspended) return;
             overlay.opening = NO;
             if (accepted) return;
@@ -593,7 +912,7 @@ static UIView *(*RTLCOriginalWindowHitTest)(UIWindow *, SEL, CGPoint, UIEvent *)
 static UIView *RTLCWindowHitTest(UIWindow *window, SEL selector, CGPoint point, UIEvent *event) {
     UIView *normal = RTLCOriginalWindowHitTest(window, selector, point, event);
     if (!event || event.type != UIEventTypeTouches || !normal) return normal;
-    RTLCEdgeOverlay *overlay = objc_getAssociatedObject(window, &overlayKey);
+    DriftEdgeOverlay *overlay = objc_getAssociatedObject(window, &overlayKey);
     if (!overlay || overlay.superview != window || window.subviews.lastObject == overlay ||
         [normal isDescendantOfView:overlay] || !isCandidate(window) || !isActiveWindow(window) ||
         !CGRectContainsPoint(window.bounds, point)) return normal;
@@ -617,7 +936,7 @@ static void RTLCInstallWindowHitTest(void) {
 #endif
 
 static void refreshWindow(UIWindow *window, BOOL selected) {
-    RTLCEdgeOverlay *overlay = objc_getAssociatedObject(window, &overlayKey);
+    DriftEdgeOverlay *overlay = objc_getAssociatedObject(window, &overlayKey);
     if (!selected) {
         if (overlay) {
             [overlay removeFromSuperview];
@@ -626,7 +945,7 @@ static void refreshWindow(UIWindow *window, BOOL selected) {
         return;
     }
     if (!overlay) {
-        overlay = [[RTLCEdgeOverlay alloc] initWithFrame:window.bounds];
+        overlay = [[DriftEdgeOverlay alloc] initWithFrame:window.bounds];
         // Keep the guest overlay above ordinary sibling layers in the same window.
         overlay.layer.zPosition = 1000;
         objc_setAssociatedObject(window, &overlayKey, overlay, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
