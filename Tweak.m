@@ -110,7 +110,7 @@ static CGFloat bounded(CGFloat value, CGFloat low, CGFloat high) {
     return MIN(MAX(value, low), MAX(low, high));
 }
 
-// Observe the same touch as the glass. Use coordinates of the stationary overlay,
+// Track the stationary overlay independently of the visual and its opacity,
 // so moving the key underneath the finger never changes the measured distance.
 @interface DriftEdgeTouch : UIGestureRecognizer
 @property(nonatomic, weak) UIView *coordinateView;
@@ -172,6 +172,9 @@ static char RTLCGeometryContext;
 @property(nonatomic, strong) DriftObserver *observer;
 @property(nonatomic, strong) DriftField *field;
 @property(nonatomic, strong) UIView *panel;
+@property(nonatomic, weak) UIStackView *bodyStack;
+@property(nonatomic, weak) UIStackView *samples;
+@property(nonatomic, weak) NSLayoutConstraint *cardWidth;
 @property(nonatomic) BOOL tracking;
 @property(nonatomic) BOOL holdFired;
 @property(nonatomic, strong) UIImpactFeedbackGenerator *holdFeedback;
@@ -342,6 +345,14 @@ static char RTLCGeometryContext;
     [self refreshPanel];
     [self askReset];
 }
+- (void)layoutPanel {
+    if (!self.panel) return;
+    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
+    BOOL wide = safe.size.width >= 480 && safe.size.width > safe.size.height;
+    self.cardWidth.constant = wide ? 650 : 410;
+    self.bodyStack.axis = wide ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    self.samples.axis = wide ? UILayoutConstraintAxisVertical : UILayoutConstraintAxisHorizontal;
+}
 - (void)showPanel {
     if (self.panel || self.suspended) return;
     self.isAccessibilityElement = NO;
@@ -362,15 +373,22 @@ static char RTLCGeometryContext;
         [self button:DText(@"完成", @"Done") action:@selector(closePanel)]]];
     [card.contentView addSubview:header];
     UIScrollView *scroll = [UIScrollView new];
-    [card.contentView addSubview:scroll];
+    UIStackView *preview = [UIStackView new];
+    UIStackView *body = [[UIStackView alloc] initWithArrangedSubviews:@[preview, scroll]];
+    body.spacing = 12;
+    [card.contentView addSubview:body];
+    self.bodyStack = body;
+    self.samples = preview;
     UIStackView *stack = [UIStackView new];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 8;
     [scroll addSubview:stack];
-    for (UIView *view in @[card, header, scroll, stack]) view.translatesAutoresizingMaskIntoConstraints = NO;
+    for (UIView *view in @[card, header, body, stack]) view.translatesAutoresizingMaskIntoConstraints = NO;
     UILayoutGuide *safe = self.panel.safeAreaLayoutGuide;
     NSLayoutConstraint *width = [card.widthAnchor constraintEqualToConstant:410];
     width.priority = 999;
+    self.cardWidth = width;
+    [self layoutPanel];
     NSLayoutConstraint *height = [card.heightAnchor constraintEqualToConstant:720];
     height.priority = 999;
     [NSLayoutConstraint activateConstraints:@[width, height,
@@ -381,36 +399,40 @@ static char RTLCGeometryContext;
         [header.topAnchor constraintEqualToAnchor:card.topAnchor constant:6],
         [header.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:20],
         [header.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-20],
-        [scroll.topAnchor constraintEqualToAnchor:header.bottomAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
-        [scroll.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
+        [body.topAnchor constraintEqualToAnchor:header.bottomAnchor],
+        [body.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-12],
+        [body.leadingAnchor constraintEqualToAnchor:header.leadingAnchor],
+        [body.trailingAnchor constraintEqualToAnchor:header.trailingAnchor],
         [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
         [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
         [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-10]
     ]];
-    UIStackView *preview = [UIStackView new];
     preview.distribution = UIStackViewDistributionFillEqually;
     preview.spacing = 8;
-    [preview.heightAnchor constraintEqualToConstant:106].active = YES;
+    // Only the unconstrained dimension follows the preferred tile size.
+    NSLayoutConstraint *tileWidth = [preview.widthAnchor constraintEqualToConstant:132];
+    NSLayoutConstraint *tileHeight = [preview.heightAnchor constraintEqualToConstant:106];
+    tileWidth.priority = tileHeight.priority = 750;
+    [NSLayoutConstraint activateConstraints:@[tileWidth, tileHeight]];
     for (int i = 1; i <= 2; i++) {
         UIView *tile = [[UIView alloc] initWithFrame:CGRectMake(0,0,120,106)];
         tile.backgroundColor = i == 1 ? UIColor.systemIndigoColor : UIColor.systemTealColor;
         tile.layer.cornerRadius = 16;
         UILabel *caption = [self label:i == 1 ? DText(@"活跃", @"Active") : DText(@"静止", @"Idle")];
+        caption.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
         caption.textColor = UIColor.whiteColor;
         caption.frame = CGRectMake(12, 30, 80, 46);
         [tile addSubview:caption];
         UIView *sample = DMaterial();
         sample.tag = 300+i;
         sample.center = CGPointMake(100,53);
-        sample.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+        sample.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleBottomMargin;
         [tile addSubview:sample];
         [preview addArrangedSubview:tile];
     }
-    [stack addArrangedSubview:preview];
+
     for (int i = 0; i < 4; i++) {
         UILabel *label = [self label:@""];
         label.tag = 200+i;
@@ -447,6 +469,8 @@ static char RTLCGeometryContext;
     self.backgroundColor = UIColor.clearColor;
     self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.isAccessibilityElement = YES;
+    self.accessibilityCustomActions = @[[[UIAccessibilityCustomAction alloc]
+        initWithName:DText(@"打开设置", @"Open settings") target:self selector:@selector(accessSettings:)]];
     self.accessibilityTraits = UIAccessibilityTraitButton;
     self.accessibilityLabel = DText(@"返回 LiveContainer", @"Return to LiveContainer");
     self.accessibilityHint = DText(@"轻点返回，双击设置，长按拖动", @"Tap to return, double tap for settings, hold to drag");
@@ -677,6 +701,7 @@ static char RTLCGeometryContext;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
+    [self layoutPanel];
     CGRect area = [self safeMovementArea];
     // Old builds stored a safe-area ratio. Recover previous portrait endpoints
     // on a matching layout, without reinterpreting arbitrary landscape values.
@@ -684,6 +709,11 @@ static char RTLCGeometryContext;
         self.previousArea = area;
         [self cancelInteraction];
         [self wake];
+    }
+    if (self.field && (![self.glass isDescendantOfView:self.field] ||
+                       self.glass.superview.hidden || !self.field.isSecureTextEntry)) {
+        [self plain];
+        [self.panel viewWithTag:401].hidden = NO;
     }
     if (!self.tracking) self.carrier.center = [self parkedCenter];
     self.carrier.layer.shadowOffset = CGSizeMake(self.leading ? 1 : -1, 0);
@@ -708,15 +738,15 @@ static char RTLCGeometryContext;
 - (CGRect)accessibilityFrame {
     return UIAccessibilityConvertFrameToScreenCoordinates([self targetAround:self.carrier.center], self);
 }
+- (BOOL)accessSettings:(UIAccessibilityCustomAction *)action {
+    [self showPanel];
+    return YES;
+}
 - (BOOL)accessibilityActivate { [self returnToLC]; return YES; }
 
 - (void)wake {
     if (self.suspended || !self.window) return;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rest) object:nil];
-    [UIView animateWithDuration:0.15 delay:0 options:animationOptions animations:^{
-        if (!self.tracking) self.carrier.transform = CGAffineTransformIdentity;
-        self.edgeHighlight.alpha = 1;
-    } completion:nil];
     [self setOpacity:_values[1] duration:.12];
     if (driftCanFade(self.down, self.tracking, self.panel != nil, self.suspended))
         [self performSelector:@selector(rest) withObject:nil afterDelay:_values[3] inModes:@[NSRunLoopCommonModes]];
@@ -854,7 +884,7 @@ static char RTLCGeometryContext;
 }
 - (void)returnToLC {
     NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
-    if (self.suspended || self.opening || self.failureAlert || now < self.nextOpenTime ||
+    if (self.panel || self.suspended || self.opening || self.failureAlert || now < self.nextOpenTime ||
         !self.window || !RTLCIsGuestApp()) return;
     self.opening = YES;
     NSUInteger request = ++self.requestID;
@@ -883,9 +913,9 @@ static char RTLCGeometryContext;
             while (presenter.presentedViewController) presenter = presenter.presentedViewController;
             if (presenter.viewIfLoaded.window != window || presenter.isBeingDismissed ||
                 presenter.isBeingPresented || [presenter isKindOfClass:UIAlertController.class]) return;
-            UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"无法返回 LiveContainer"
-                message:@"当前 App 没能打开 LiveContainer 的返回链接。" preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+            UIAlertController *alert = [UIAlertController alertControllerWithTitle:DText(@"无法返回 LiveContainer", @"Cannot return to LiveContainer")
+                message:DText(@"当前 App 没能打开 LiveContainer 的返回链接。", @"This app could not open the LiveContainer link.") preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:DText(@"好", @"OK") style:UIAlertActionStyleDefault handler:nil]];
             overlay.failureAlert = alert;
             [presenter presentViewController:alert animated:YES completion:nil];
         });

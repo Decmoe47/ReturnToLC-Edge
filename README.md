@@ -1,53 +1,45 @@
-# ReturnToLC Edge
+# DriftLC
 
 简体中文 | [English](README.en.md)
 
-在 LiveContainer 里运行 App 时，轻点屏幕边缘的悬浮侧键，即可返回 LiveContainer 主界面。不用开多任务，也不用折腾快捷指令。
+DriftLC 是从 Shigz007 的 [ReturnToLC Edge](https://github.com/Shigz007/ReturnToLC-Edge) 衍生的 LiveContainer 侧键插件，沿用 [AGPL-3.0](LICENSE)。上游没有正式 Release，起点为 v0.5.0 预发布版及其后的文档更新（7248f83）。本版 **v1.0.0-beta.1 尚未真机验证**。
 
-> 这是由 LiveContainer 加载的非官方 `.dylib` 插件，不是独立 App 或 IPA，不会出现在系统桌面、LiveContainer 主界面或未加载它的 App 里。
+想在看视频时让侧键淡下去，又不希望独立悬浮窗口影响 cilicili 的横屏状态栏，因此保留了上游的宿主窗口、页面切换后置顶和点击恢复机制。没有新增窗口、方向或状态栏 Hook，也不更改宿主 SDK 配置。设计参考了 [LCFloatingMenu](https://github.com/dompling/LC-SS-widget-export/tree/main/LCFloatingMenu) 和 [ScreenshotPreventing-iOS](https://github.com/yoxisem544/ScreenshotPreventing-iOS)。
 
-## 0.5.0 预览版
+## 安装
 
-* **长按与拖拽手感升级**：长按解锁缩短至 `0.35 秒` 并容许轻微抖动；拖动时加入弹性形变与边缘阻尼，慢拖就近贴边，横向快甩可直接换边（轻点返回不变）。
-* **闲置自动收起**：无操作 `3 秒` 后向屏幕边缘收起一部分，减少内容遮挡，同时保留完整触摸范围。
-* **横屏与无障碍适配**：自动避让灵动岛和屏幕圆角，横竖屏切换保持相对高度（修复 180° 翻转未及时更新的问题）；开启系统「减弱动态效果」时自动关闭惯性、形变和闲置位移。
-* **稳定性优化**：改进页面切换后的触摸响应，并优化后台恢复、重复点击及返回失败时的处理。
+1. 在 [预发布页面](https://github.com/Decmoe47/ReturnToLC-Edge/releases/tag/v1.0.0-beta.1) 下载 **DriftLC.dylib** 到「文件」。可用 SHA256SUMS.txt 校验。先移出旧版和原版，避免两份侧键同时响应。
+2. 确认目标 App 已启用 TweakLoader。在 LiveContainer 的 Tweaks 中点「＋」→ New Folder，进入新文件夹，点「＋」→ Import Tweak 导入动态库。
+3. 目标 App 的 Tweak Folder 选择该文件夹，完全退出后重开。建议先只给一个 App 加载。停用时清空该选择并重开。
 
-## 下载与加载
+## 操作
 
-先确认目标 App 能在 LiveContainer 正常打开，且没有禁用 `TweakLoader`。
+默认在右侧约六成高度。单击返回 LiveContainer（等待约 0.32 秒排除双击），长按 0.35 秒后拖动，松手吸附或甩向另一侧。双击打开设置，同时预览两种状态。恢复默认需再次确认，会重置当前 App 的位置和外观。
 
-前往 [GitHub Releases](https://github.com/Shigz007/ReturnToLC-Edge/releases)，在对应版本的 **Assets** 里下载 `.dylib` 并存到「文件」（只用插件的话不用下 `Source code`）。
+| 设置 | 范围 | 默认 |
+| --- | --- | --- |
+| 尺寸 | 65%–165% | 100%（9 × 58 pt） |
+| 活跃透明度 | 10%–100% | 100% |
+| 静止透明度 | 0%–100% | 32% |
+| 等待时间 | 0.5–30 秒 | 3 秒 |
 
-1. 打开 LiveContainer 的 **Tweaks**，点 **「＋」→「New Folder」**，新建一个文件夹（例如 `ReturnToLC`）。
-2. 进入这个文件夹，点 **「＋」→「Import Tweak」**，导入下载的 `.dylib`。
-3. 打开目标 App 的设置，在 **Tweak Folder** 里选中刚才建的文件夹。
-4. 在系统 App 切换器里完全退出目标 App，再从 LiveContainer 打开。首次加载时，侧键默认停靠在屏幕右边约六成高度的位置。
+触摸宿主窗口会唤醒侧键，最后一指松开后重新计时。拖动、设置和后台期间暂停。淡出取代了上游闲置时向外滑动的动作。即使完全透明，原停靠位置仍有至少 32 × 76 pt 的触摸区，会响应侧键手势。旁白、切换控制、降低透明度或增强对比度可能阻止淡出。配置使用独立前缀和访客 ID，取不到 ID 时使用主包标识，若环境共用同一标识和偏好域，隔离可能失效。
 
-> **单 App 与全局加载**：建议先给一个 App 测试。确认正常后，如果想让所有支持插件的容器 App 都显示侧键，可以把 `.dylib` 移到 `Tweaks` 根目录。**注意：不要在根目录和专用文件夹里同时保留两份。**
->
-> **如果 `Tweak Folder` 是灰色的**：先确认你在管理主 LiveContainer。共享 App（Shared App）的这一项只读，可按 [LiveContainer 官方 Tweaks 指南](https://livecontainer.github.io/docs/guides/tweaks) 暂时切为私有 App，配置好后再切回。
+## 截屏时隐藏悬浮按钮（实验性）
 
-## 侧键怎么用
+默认开启，可双击后即时关闭。此功能使用非官方的 iOS 安全渲染机制，属于实验性功能，可能因系统版本、宿主 App 或 LiveContainer 环境不同而失效，也可能影响 Liquid Glass 显示效果。遇到异常时请关闭此功能。
 
-* **轻点**：请求返回 LiveContainer 主界面。若弹出切换确认，按提示继续即可。
-* **长按并拖动**：原地按住约 0.35 秒，震一下后继续按着拖。松手时按位置和速度选边停靠，位置按 App 独立保存。
-* **只长按、不拖动**：松手不会返回；还没到长按时间就明显滑动，既不会移动侧键也不会触发返回。
-* **玻璃外观**：iOS / iPadOS 26 及以上请求 UIKit 原生 Liquid Glass，较早版本使用系统磨砂。如果目标 App 需要开启「强制 SDK」才能正常运行，保留该设置即可。
+仅把胶囊放入禁止编辑的安全文本框画布，设置面板和预览仍会出现在截图里。未找到合适画布时回退并提示。画布存在也无法证明系统采集时会排除它。系统截屏是单帧，录屏持续采集，两者均依赖系统处理安全内容，没有单独检测录屏。请勿依赖此功能保护隐私。
 
-## 更新、停用与排查
+若遇到黑块、玻璃异常、宿主画面缺失或截图仍有侧键，双击原停靠位置关闭开关，再对比同一画面。无法操作时从 Tweak Folder 移出插件并重启目标 App。反馈请附系统、容器、App 版本及复现步骤。
 
-* **更新**：移出正在加载的旧版 `.dylib`，再导入新版，完全退出并重开目标 App（不要同时加载新旧两份）。
-* **停用**：单 App 加载时清空它的 `Tweak Folder`；全局加载时从 `Tweaks` 根目录移出插件文件。改完完全退出并重开目标 App，不用卸载 App。
-* **没看到侧键**：检查文件是否导入了正确的文件夹、目标 App 是否选中了该文件夹、`TweakLoader` 是否开启，以及是否已彻底退出并重开。
-* **看得见但点不到**：先等页面切换动画完成。如果页面已经稳定仍复现，反馈时请附上 iOS 版本、LiveContainer 版本、目标 App 以及在哪一步开始点不到。
-* **点了却没返回**：侧键复用的是 LiveContainer 自带的返回入口，先留意有没有被系统的切换确认弹窗挡住。
+## 构建与验证
 
-## 测试与构建
+macOS 安装含 iOS 26+ SDK 的 Xcode 后运行 `bash build.sh`。生成签名的 arm64 动态库（最低部署目标 iOS 15），并运行 C 测试、架构及签名检查。Actions 另构建禁用上游 UIWindow 点击恢复 Hook 的对照版（RTLC_WINDOW_FALLBACK=0），仅用于排查。
 
-* **测试状态**：本地手势逻辑测试已通过，v0.5.0 默认版也已在作者的设备上试用。尚未覆盖所有机型、系统版本和容器 App，因此仍标为预发行版。开启「减弱动态效果」可关闭惯性、形变、弹性和闲置位移。
-* **自行构建**：可直接触发 GitHub Actions，或在装有 iPhoneOS 26 及以上 SDK 的 Mac 上运行 `bash build.sh`。产物在 `out` 目录中，包含 `arm64` `.dylib` 和用于校验的 `SHA256SUMS.txt`。
+**以下全部待真机验证**，请在 iOS 26、27 的 LiveContainer 中分别测试。
 
-## 许可证
-
-ReturnToLC Edge 使用 [GNU AGPL-3.0](https://github.com/Shigz007/ReturnToLC-Edge/blob/main/LICENSE) 许可证。
+- 单击返回、双击不返回、长按拖动、换边、旋转 180°、重开恢复，确认两个 App 设置互不影响，重置仅影响当前 App。
+- 调整四个滑块，对比预览与实际侧键。静止设为 0%，测试盲点按、拖动、宿主滚动与多指触摸、后台恢复、切换窗口。
+- 页面跳转、Tab、模态、遮挡后点击。cilicili 横屏全屏和退出时检查时间是否与标题重叠、状态栏是否恢复。
+- 关闭面板，分别开关保护，在明暗背景截屏并录屏，逐帧核对侧键、背景、玻璃、键盘及触摸。调试时令画布匹配失败检查回退。
